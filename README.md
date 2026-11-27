@@ -1,14 +1,14 @@
 # IncandescenceArchiver_repair
 GPT6 VibeCoding
 
+archive.py  
+替换原版  
+修正convert使用的safe_filename错误的问题  
+修正render-html、clean-html、build-index优先选择convert生成的错误filename文件的问题  
+增加了指定时间范围参数--tweet-after 2020-01-01 --tweet-before 2024-01-01
+
 IncandescenceReader修复版main.js  
 替换原版 解决视频无法播放的问题
-
-python apply_convert_filename_fix.py  
-一次性补丁 修正archive.py中convert使用的safe_filename错误的问题  
-
-python apply_render_media_priority_fix.py  
-一次性补丁 修正archive.py中render-html、clean-html、build-index优先选择convert生成的错误filename文件的问题
 
 ————————————————————————————
 
