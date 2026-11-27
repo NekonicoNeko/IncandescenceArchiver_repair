@@ -5,7 +5,9 @@ archive.py
 替换原版  
 修正convert使用的safe_filename错误的问题  
 修正render-html、clean-html、build-index优先选择convert生成的错误filename文件的问题  
-增加了用于fetch-cdx的指定时间范围参数--tweet-after 2020-01-01 --tweet-before 2024-01-01，UTC时间，支持 YYYY-MM-DD 或 YYYYMMDD
+增加了用于fetch-cdx的指定时间范围参数--tweet-after 2020-01-01 --tweet-before 2024-01-01，UTC时间，支持 YYYY-MM-DD 或 YYYYMMDD  
+增加了build-index时 未找到 #parentdate 和 无对应 JSON 时的具体文件显示  
+修改build-index 兼容了旧版Twitterhtml页面和Twitter API v1 JSON
 
 IncandescenceReader修复版main.js  
 替换原版 解决视频无法播放的问题
@@ -20,6 +22,9 @@ python ../../media_repair.py
 avatar,imgvid:扫描并下载本地缺失资源，imgvid可加--type images/videos  
 status：备份主状态索引和现有 TXT，按本地文件修正不正确状态，重新生成正确状态 TXT  
 html：检测JSON及本地文件存在，但HTML缺失引用的图片，为HTML重新插入缺失的本地图片引用  
+
+python ../../legacy_html_media_repair.py scan/download  
+适用于Twitter API v1格式的媒体补下载工具
 
 ————————————————————————————
 
