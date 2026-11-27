@@ -3661,6 +3661,7 @@ def cmd_build_index(args: argparse.Namespace) -> int:
             no_date.append(fname)
             iso_date = _bi_fname_to_iso(fname)
 
+        json_data = None
         json_fname = os.path.splitext(fname)[0] + ".json"
         json_path  = os.path.join(JSON_DIR, json_fname)
 
@@ -3696,6 +3697,9 @@ def cmd_build_index(args: argparse.Namespace) -> int:
                     if local_av not in wanted_avatars:
                         wanted_avatars.append(local_av)
 
+        if meta.get("_ia_legacy_v1"):
+            _ia_bi_v2_legacy_avatar(render_data, json_data, avatar_index, wanted_avatars)
+
         def clean_urls(s: str, urls: list[str]) -> str:
             if not s or not urls:
                 return s
@@ -3723,13 +3727,13 @@ def cmd_build_index(args: argparse.Namespace) -> int:
             "reply_type":      meta["reply_type"],
             "has_quoted":      meta["has_quoted"],
             "quoted_id":       meta["quoted_id"],
-            "has_media":       meta["has_media"],
+            "has_media":       bool(meta["has_media"] or render_data.get("_ia_legacy_html_has_media")),
             "media_keys":      meta["media_keys"],
             "author_name":     render_data["author_name"],
             "author_username": render_data["author_username"],
             "author_avatar":   render_data["author_avatar"],
             "body_text":       clean_body,
-            "images":          render_data["images"] if meta.get("media_keys") else [],
+            "images":          _ia_bi_v2_record_images(render_data, meta, wanted_images),
             "wanted_images":     wanted_images,
             "embedded_images":   embedded_images,
             "wanted_videos":     wanted_videos,
@@ -3792,9 +3796,15 @@ def cmd_build_index(args: argparse.Namespace) -> int:
     safe_print(f"  其中 {added_virtual} 条为虚拟条目（从 embedded-tweet-container 提取的外人推文，本地无独立 html 文件）")
     if no_date:
         safe_print(f"\n警告：{len(no_date)} 个文件未找到 #parentdate，已用文件名时间戳降级")
+        # IA_BUILD_INDEX_SHOW_PROBLEM_FILES_V2
+        for problem_fname in no_date:
+            safe_print(f"  - {problem_fname}")
     if no_json:
         pct = len(no_json) / total * 100
         safe_print(f"\n注意：{len(no_json)} 个文件（{pct:.1f}%）无对应 JSON，使用 HTML 结构降级推断")
+        # IA_BUILD_INDEX_SHOW_PROBLEM_FILES_V2
+        for problem_fname in no_json:
+            safe_print(f"  - {problem_fname}")
         safe_print("  → 跑 fetch-html 补全 JSON 数据后，重新运行本子命令可获得完整字段")
     return 0
 
@@ -6155,6 +6165,276 @@ def _twdate_ia_entry(main_func):
         raise exited
     return result
 # DATEFILTER-PATCH-END-IA
+
+# IA-LEGACY-TWITTER-HTML-COMPAT-BEGIN
+# 仅识别旧版 Twitter 原站 permalink 页面：其它 HTML 继续使用原有解析器。
+_ia_legacy_original_extract_date = _bi_extract_date
+_ia_legacy_original_render_data = _bi_extract_render_data
+_ia_legacy_original_extract_text = _bi_extract_text
+
+
+def _ia_legacy_tweet_root(html_text):
+    """返回主推文节点，不从侧栏、回复或推荐推文中误取时间和正文。"""
+    if 'permalink-tweet' not in html_text or 'js-tweet-text' not in html_text:
+        return None
+    if 'nonjsonview' in html_text:
+        return None
+    soup = BeautifulSoup(html_text, 'html.parser')
+    return soup.select_one('div.tweet.permalink-tweet.js-original-tweet[data-tweet-id]')
+
+
+def _ia_legacy_body(root):
+    node = root.select_one('div.js-tweet-text-container p.js-tweet-text')
+    if node is None:
+        node = root.select_one('p.js-tweet-text')
+    if node is None:
+        return ''
+    copy_node = BeautifulSoup(str(node), 'html.parser')
+    # 原站的图片短链接以隐藏 a 标签表示，不应混进正文。
+    for tag in copy_node.select('a.u-hidden, a[data-pre-embedded="true"], .visuallyhidden'):
+        tag.decompose()
+    for br in copy_node.find_all('br'):
+        br.replace_with('\n')
+    text = copy_node.get_text(separator='', strip=False)
+    lines = [line.strip() for line in text.replace('\r\n', '\n').replace('\r', '\n').split('\n')]
+    # 不清除正文内真实的换行，只去除前后空行与纯缩进。
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return '\n'.join(lines)[:TEXT_MAX]
+
+
+def _bi_extract_date(html_text):
+    existing = _ia_legacy_original_extract_date(html_text)
+    if existing:
+        return existing
+    root = _ia_legacy_tweet_root(html_text)
+    if root is None:
+        return ''
+    # Twitter 旧版 HTML 把发布时间存储于主推文的 Unix 时间戳属性。
+    node = root.select_one('a.tweet-timestamp [data-time-ms]')
+    if node is None:
+        node = root.select_one('a.tweet-timestamp [data-time]')
+    if node is None:
+        return ''
+    try:
+        if node.get('data-time-ms'):
+            seconds = int(node['data-time-ms']) / 1000
+        else:
+            seconds = int(node['data-time'])
+        parsed = datetime.fromtimestamp(seconds, tz=timezone.utc)
+        return parsed.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    except (ValueError, TypeError, OverflowError, OSError):
+        return ''
+
+
+def _bi_extract_render_data(html_text):
+    existing = _ia_legacy_original_render_data(html_text)
+    root = _ia_legacy_tweet_root(html_text)
+    if root is None:
+        return existing
+
+    # data-name 完整保留原名中的 Emoji；作者名不要误取侧栏账号。
+    existing['author_name'] = root.get('data-name') or ''
+    if not existing['author_name']:
+        author = root.select_one('.permalink-header .fullname')
+        if author is not None:
+            existing['author_name'] = author.get_text(' ', strip=True)
+    username = (root.get('data-screen-name') or '').lstrip('@')
+    if not username:
+        uname = root.select_one('.permalink-header .username b')
+        username = uname.get_text(strip=True).lstrip('@') if uname else ''
+    existing['author_username'] = '@' + username if username else ''
+
+    avatar = root.select_one('.permalink-header img.avatar')
+    if avatar is not None:
+        existing['author_avatar'] = avatar.get('src') or ''
+    existing['body_text'] = _ia_legacy_body(root)
+
+    # 旧版 .AdaptiveMedia 不使用 .tweet-image。只索引本地已存在的图片，
+    # 防止往 Reader 的索引写入网络链接；实际 HTML 内容不被本补丁改写。
+    image_index = _bi_build_image_index()
+    found = []
+    for photo in root.select('.AdaptiveMedia-photoContainer'):
+        image_url = photo.get('data-image-url') or ''
+        if not image_url:
+            img = photo.find('img')
+            image_url = (img.get('src') or '') if img else ''
+        basename = extract_image_basename(image_url)
+        local = image_index.get(basename) if basename else None
+        if local and local not in found:
+            found.append(local)
+    existing['images'] = found
+    return existing
+
+
+def _bi_extract_text(html_text):
+    root = _ia_legacy_tweet_root(html_text)
+    if root is not None:
+        return _ia_legacy_body(root)
+    return _ia_legacy_original_extract_text(html_text)
+
+# IA-LEGACY-TWITTER-HTML-COMPAT-END
+
+# IA-LEGACY-TWITTER-BUILD-INDEX-V2-BEGIN
+# 第二版：修复旧版 Twitter API v1 JSON 的 build-index 字段与媒体关联。
+# 不改动标准 v2 JSON 的解析行为。
+_ia_bi_v2_previous_extract_from_json = _bi_extract_from_json
+_ia_bi_v2_previous_extract_render_data = _bi_extract_render_data
+
+
+def _ia_bi_v2_is_legacy_json(data):
+    return (isinstance(data, dict)
+            and not isinstance(data.get('data'), dict)
+            and bool(data.get('id_str') or data.get('id'))
+            and ('text' in data or 'full_text' in data))
+
+
+def _ia_bi_v2_media_items(data):
+    """优先 extended_entities，回退 entities，按媒体 id/URL 去重。"""
+    extended = (data.get('extended_entities') or {}).get('media') or []
+    ordinary = (data.get('entities') or {}).get('media') or []
+    found, seen = [], set()
+    for item in list(extended) + list(ordinary):
+        if not isinstance(item, dict):
+            continue
+        kind = item.get('type') or ''
+        url = item.get('media_url_https') or item.get('media_url') or ''
+        identity = str(item.get('id_str') or item.get('id') or '')
+        key = (kind, identity or url)
+        if not key[1] or key in seen:
+            continue
+        seen.add(key)
+        found.append(item)
+    return found
+
+
+def _ia_bi_v2_legacy_meta(data):
+    """把 Twitter API v1 单层 JSON 映射到 build-index 现有字段。"""
+    tweet_id = str(data.get('id_str') or data.get('id') or '')
+    reply_id = str(data.get('in_reply_to_status_id_str') or data.get('in_reply_to_status_id') or '')
+    quoted_id = str(data.get('quoted_status_id_str') or data.get('quoted_status_id') or '')
+    conversation_id = str(data.get('conversation_id_str') or data.get('conversation_id') or '')
+    if not conversation_id and not reply_id:
+        conversation_id = tweet_id  # 仅根推文能安全确定 conversation_id
+    raw_text = (data.get('full_text')
+                or (data.get('extended_tweet') or {}).get('full_text')
+                or data.get('text') or '')
+    result = {
+        'tweet_id': tweet_id,
+        'conversation_id': conversation_id,
+        'is_reply': bool(reply_id),
+        'reply_to_id': reply_id,
+        'reply_type': 'replied_to' if reply_id else ('quoted' if quoted_id else ''),
+        'has_quoted': bool(quoted_id or data.get('is_quote_status')),
+        'quoted_id': quoted_id,
+        'has_media': False,
+        # v1 中没有 media_keys，不能伪造真实 v2 media_keys。
+        'media_keys': [],
+        'wanted_basenames': [],
+        'embedded_basenames': [],
+        'wanted_video_keys': [],
+        'embedded_video_keys': [],
+        'remove_urls': [],
+        'embedded_remove_urls': [],
+        'raw_text': raw_text[:TEXT_MAX],
+        '_ia_legacy_v1': True,
+    }
+    media_items = _ia_bi_v2_media_items(data)
+    result['has_media'] = bool(media_items)
+    images, videos, removed = set(), set(), set()
+    for media in media_items:
+        media_type = media.get('type') or ''
+        media_url = media.get('media_url_https') or media.get('media_url') or ''
+        if media_type == 'photo' and media_url:
+            basename = extract_image_basename(media_url)
+            if basename and basename not in images:
+                images.add(basename)
+                result['wanted_basenames'].append(basename)
+        elif media_type in ('video', 'animated_gif'):
+            video_info = media.get('video_info') or {}
+            for variant in video_info.get('variants') or []:
+                if variant.get('content_type') != 'video/mp4':
+                    continue
+                key = extract_video_media_key(variant.get('url') or '')
+                if key:
+                    if key not in videos:
+                        videos.add(key)
+                        result['wanted_video_keys'].append(key)
+                    break
+            # 视频缩略图也是 v1 媒体记录里独立可用的图片资源。
+            if media_url:
+                basename = extract_image_basename(media_url)
+                if basename and basename not in images:
+                    images.add(basename)
+                    result['wanted_basenames'].append(basename)
+        short_url = media.get('url') or ''
+        if short_url.startswith('https://t.co/') and short_url not in removed:
+            removed.add(short_url)
+            result['remove_urls'].append(short_url)
+    for entry in (data.get('entities') or {}).get('urls') or []:
+        if not isinstance(entry, dict):
+            continue
+        short_url = entry.get('url') or ''
+        expanded = entry.get('expanded_url') or ''
+        if (short_url.startswith('https://t.co/') and short_url not in removed
+                and (entry.get('media_key') or '/status/' in expanded)):
+            removed.add(short_url)
+            result['remove_urls'].append(short_url)
+    return result
+
+
+def _bi_extract_from_json(json_data, tweet_id_index=None):
+    if _ia_bi_v2_is_legacy_json(json_data):
+        return _ia_bi_v2_legacy_meta(json_data)
+    return _ia_bi_v2_previous_extract_from_json(json_data, tweet_id_index)
+
+
+def _bi_extract_render_data(html_text):
+    result = _ia_bi_v2_previous_extract_render_data(html_text)
+    root = _ia_legacy_tweet_root(html_text)
+    if root is not None:
+        result['_ia_legacy_html'] = True
+        result['_ia_legacy_html_has_media'] = bool(root.select_one(
+            '.AdaptiveMedia-photoContainer, .AdaptiveMedia-videoContainer, '
+            '.PlayableMedia, video'))
+    return result
+
+
+def _ia_bi_v2_record_images(render_data, meta, wanted_images):
+    """标准 v2 逻辑保持原样；v1 根据真实 media_url 及本地文件入索引。"""
+    if meta.get('media_keys'):
+        return render_data['images']
+    if meta.get('_ia_legacy_v1'):
+        # v1 不带 media_keys；只收录 JSON 指明且真实存在的本地媒体。
+        # 如果旧版 HTML 中也有同一图片，避免重复。
+        return list(dict.fromkeys(wanted_images))
+    if render_data.get('_ia_legacy_html'):
+        return render_data['images']
+    return []
+
+
+def _ia_bi_v2_legacy_avatar(render_data, json_data, avatar_index, wanted_avatars):
+    """v1 的 user 在根层，不在 includes.users；补作者和头像索引。"""
+    user = json_data.get('user') or {}
+    if not isinstance(user, dict):
+        return
+    if not render_data.get('author_name'):
+        render_data['author_name'] = user.get('name') or ''
+    if not render_data.get('author_username') and user.get('screen_name'):
+        render_data['author_username'] = '@' + str(user['screen_name']).lstrip('@')
+    url = user.get('profile_image_url_https') or user.get('profile_image_url') or ''
+    if url:
+        if not render_data.get('author_avatar'):
+            render_data['author_avatar'] = _bi_resolve_avatar(url, avatar_index)
+        pid = extract_profile_image_id(url)
+        if pid and pid in avatar_index:
+            local = avatar_index[pid]
+            if local not in wanted_avatars:
+                wanted_avatars.append(local)
+
+# IA-LEGACY-TWITTER-BUILD-INDEX-V2-END
 
 if __name__ == "__main__":
     sys.exit(_twdate_ia_entry(main))
