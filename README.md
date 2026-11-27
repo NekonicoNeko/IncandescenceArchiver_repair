@@ -5,7 +5,7 @@ archive.py
 替换原版  
 修正convert使用的safe_filename错误的问题  
 修正render-html、clean-html、build-index优先选择convert生成的错误filename文件的问题  
-增加了指定时间范围参数--tweet-after 2020-01-01 --tweet-before 2024-01-01
+增加了指定时间范围参数--tweet-after 2020-01-01 --tweet-before 2024-01-01，，UTC时间，支持 YYYY-MM-DD 或 YYYYMMDD
 
 IncandescenceReader修复版main.js  
 替换原版 解决视频无法播放的问题
