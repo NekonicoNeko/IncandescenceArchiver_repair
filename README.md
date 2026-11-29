@@ -7,7 +7,8 @@ archive.py
 修正render-html、clean-html、build-index优先选择convert生成的错误filename文件的问题  
 增加了用于fetch-cdx的指定时间范围参数--tweet-after 2020-01-01 --tweet-before 2024-01-01，UTC时间，支持 YYYY-MM-DD 或 YYYYMMDD  
 增加了build-index时 未找到 #parentdate 和 无对应 JSON 时的具体文件显示  
-修改build-index 兼容了旧版Twitterhtml页面和Twitter API v1 JSON
+修改build-index 兼容了旧版Twitterhtml页面和Twitter API v1 JSON  
+取消了【用户更换头像后，虽然 PID 改变，仍然通过用户名或显示名称匹配来复用已有头像】的机制
 
 IncandescenceReader修复版main.js  
 替换原版 解决视频无法播放的问题
