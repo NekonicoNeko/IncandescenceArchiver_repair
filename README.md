@@ -14,12 +14,13 @@ IncandescenceReader修复版main.js
 
 ————————————————————————————
 
-修复头像/推文媒体/状态清洗/HTML图片引用
+修复头像/推文媒体/状态清洗/HTML图片引用/banner归档
 
 python ../../media_repair.py  
-默认自动顺序执行四步修复  
-子指令：avatar/imgvid/status/html，加--scan仅扫描  
+默认自动顺序执行四步修复+banner归档  
+子指令：avatar/banner/imgvid/status/html，加--scan仅扫描  
 avatar,imgvid:扫描并下载本地缺失资源，imgvid可加--type images/videos  
+banner:扫描并下载并归档本地缺失资源,创建banner历史记录
 status：备份主状态索引和现有 TXT，按本地文件修正不正确状态，重新生成正确状态 TXT  
 html：检测JSON及本地文件存在，但HTML缺失引用的图片，为HTML重新插入缺失的本地图片引用  
 
