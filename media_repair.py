@@ -3,9 +3,12 @@
 """IncandescenceArchiver unified media repair tool.
 
 Run from accounts/<username>:
-    python ../../media_repair.py              # avatar -> imgvid -> status -> html
+    python ../../media_repair.py              # avatar -> banner -> imgvid -> status -> html
     python ../../media_repair.py avatar       # download missing avatars
     python ../../media_repair.py avatar --scan
+    python ../../media_repair.py banner       # archive historical profile banners
+    python ../../media_repair.py banner --scan
+    python ../../media_repair.py banner --user-id 123456
     python ../../media_repair.py imgvid       # download missing images/videos
     python ../../media_repair.py imgvid --scan
     python ../../media_repair.py imgvid --type images
@@ -30,7 +33,7 @@ import types
 from datetime import datetime
 from pathlib import Path
 
-ORDER = ('avatar', 'imgvid', 'status', 'html')
+ORDER = ('avatar', 'banner', 'imgvid', 'status', 'html')
 
 # ===== avatar_repair.py: original implementation (embedded) =====
 _SOURCE_AVATAR = r'''
@@ -1657,6 +1660,453 @@ if __name__ == "__main__":
 '''
 
 
+# ===== banner_repair: independent implementation (embedded) =====
+_SOURCE_BANNER = r'''
+# Historical profile banner repair. Independent of IA status records.
+from __future__ import annotations
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+BANNER_RE = re.compile(r'^/profile_banners/(\d+)/(\d+)(?:/[^?#]*)?$')
+FILE_RE = re.compile(r'^(\d{14})_(\d{14})_(\d+)\.(jpg|jpeg|png|webp|gif)$', re.I)
+FORMATS = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp', 'GIF': '.gif'}
+MAX_BYTES = 30 * 1024 * 1024
+
+
+def read_object(path):
+    obj = json.loads(path.read_text(encoding='utf-8-sig'))
+    if not isinstance(obj, dict):
+        raise ValueError(f'不是 JSON 对象：{path}')
+    return obj
+
+
+def atomic_bytes(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.' + path.name + '.', suffix='.tmp', delete=False) as f:
+            temp = Path(f.name)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def write_json(path, obj):
+    atomic_bytes(path, (json.dumps(obj, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+
+
+def uid(value):
+    s = str(value or '').strip()
+    return s if re.fullmatch(r'[0-9]+', s) else ''
+
+
+def handle(value):
+    s = str(value or '').strip().lstrip('@').lower()
+    return s if re.fullmatch(r'[a-z0-9_]{1,15}', s) else ''
+
+
+def parse_banner(value):
+    if not isinstance(value, str):
+        return None
+    url = value.strip()
+    if url.startswith('//'):
+        url = 'https:' + url
+    # Legacy snapshots sometimes preserve a Wayback wrapper.
+    m = re.match(r'^https?://web\.archive\.org/web/\d{1,14}(?:[a-z]+_)?/(https?://.+)$', url, re.I)
+    if m:
+        url = m.group(1)
+    try:
+        p = urlsplit(url)
+        if p.scheme not in ('http', 'https') or p.netloc.lower() != 'pbs.twimg.com':
+            return None
+        m = BANNER_RE.fullmatch(p.path)
+        if not m:
+            return None
+        return m.group(1), m.group(2), url
+    except ValueError:
+        return None
+
+
+def snapshot_ts(name):
+    m = re.match(r'^(\d{14})_', name)
+    if m:
+        try:
+            datetime.strptime(m.group(1), '%Y%m%d%H%M%S')
+            return m.group(1)
+        except ValueError:
+            pass
+    return ''
+
+
+def iter_users(obj):
+    # Covers normalized includes.users, legacy v1 user objects and nested GraphQL
+    # legacy/core users; does not treat a URL in arbitrary tweet text as a banner.
+    stack = [obj]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            legacy = node.get('legacy')
+            core = node.get('core')
+            legacy = legacy if isinstance(legacy, dict) else {}
+            core = core if isinstance(core, dict) else {}
+            name = handle(node.get('username') or node.get('screen_name') or legacy.get('screen_name') or core.get('screen_name'))
+            ident = uid(node.get('id_str') or node.get('rest_id') or node.get('id') or legacy.get('id_str'))
+            urls = [v for d in (node, legacy) for k in ('profile_banner_url', 'profile_banner_url_https') if (v := d.get(k))]
+            if name or urls:
+                yield name, ident, urls
+            # The parent already accounts for legacy/core user fields, but other
+            # nested users can still be visited; duplicates are harmless.
+            stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
+
+
+def collect(root, explicit_id, profile, prior):
+    files = sorted((root / 'json').glob('*.json'))
+    folder = root.parent.name
+    name = handle(profile.get('username') or profile.get('screen_name') or folder)
+    profile_id = uid(profile.get('user_id') or profile.get('id_str') or profile.get('id'))
+    folder_id = uid(folder)
+    prior_id = uid(prior.get('user_id'))
+    target = explicit_id or profile_id or folder_id or prior_id
+    if explicit_id and any(x and x != explicit_id for x in (profile_id, folder_id, prior_id)):
+        raise RuntimeError('--user-id 与现有归档身份不一致；未修改归档。')
+    if len({x for x in (profile_id, folder_id, prior_id) if x}) > 1:
+        raise RuntimeError('账号目录、profile.json 与 banner_index.json 中的 ID 不一致。')
+    inferred = set()
+    observations = {}
+    problems = []
+    for jp in files:
+        ts = snapshot_ts(jp.name)
+        try:
+            data = json.loads(jp.read_text(encoding='utf-8-sig'))
+        except Exception as exc:
+            problems.append({'json': jp.name, 'error': f'{type(exc).__name__}: {exc}'})
+            continue
+        for username, ident, urls in iter_users(data):
+            if name and username == name and ident:
+                inferred.add(ident)
+            for url in urls:
+                parsed = parse_banner(url)
+                if not parsed:
+                    if (target and ident == target) or (name and username == name):
+                        problems.append({'json': jp.name, 'error': '无法识别 banner URL', 'url': str(url)})
+                    continue
+                owner, resource, original = parsed
+                if ident and owner != ident:
+                    if (target and target in (owner, ident)) or (name and username == name):
+                        problems.append({'json': jp.name, 'error': '用户 ID 与 banner URL 所属 ID 不一致', 'url': original})
+                    continue
+                if name and username == name:
+                    inferred.add(owner)
+                if not ts:
+                    if (target and owner == target) or (name and username == name):
+                        problems.append({'json': jp.name, 'error': '无法识别文件名快照时间', 'url': original})
+                    # Keep candidate so unrecognized times never enter chronology.
+                    continue
+                if target and owner != target:
+                    continue
+                group = observations.setdefault(owner, {})
+                rec = group.setdefault(resource, {'resource_id': resource, 'first_seen': ts, 'last_seen': ts,
+                    'url': f'https://pbs.twimg.com/profile_banners/{owner}/{resource}/1500x500',
+                    'source_urls': set(), 'source_jsons': set(), 'snapshot_times': set()})
+                rec['first_seen'] = min(rec['first_seen'], ts)
+                rec['last_seen'] = max(rec['last_seen'], ts)
+                rec['source_urls'].add(original)
+                rec['source_jsons'].add(jp.name)
+                rec['snapshot_times'].add(ts)
+    if not target:
+        if len(inferred) > 1:
+            raise RuntimeError(f'用户名 @{name} 对应多个用户 ID：{sorted(inferred)}；请指定 --user-id。')
+        if inferred:
+            target = next(iter(inferred))
+        elif observations:
+            raise RuntimeError('无法可靠识别目标账号；请检查 profile.json 的 username 或指定 --user-id。')
+    elif inferred and target not in inferred:
+        problems.append({'error': '当前用户名对应的 ID 与已确认 ID 不同；继续使用已确认的 ID', 'ids': sorted(inferred)})
+    records = observations.get(target, {})
+    for rec in records.values():
+        for k in ('source_urls', 'source_jsons', 'snapshot_times'):
+            rec[k] = sorted(rec[k])
+        rec['observed_in_current_scan'] = True
+    # Retain previously discovered resources when the source JSON has disappeared.
+    # Do not use such records to pick the current homepage banner.
+    if target and prior_id == target:
+        for resource, old in (prior.get('banners') or {}).items():
+            if not isinstance(old, dict) or not uid(resource) or resource in records:
+                continue
+            if not all(snapshot_ts(str(old.get(k, '')) + '_') for k in ('first_seen', 'last_seen')):
+                continue
+            rec = {k: old[k] for k in ('first_seen', 'last_seen', 'source_urls', 'source_jsons', 'snapshot_times') if k in old}
+            rec.update(resource_id=resource, url=f'https://pbs.twimg.com/profile_banners/{target}/{resource}/1500x500', observed_in_current_scan=False)
+            records[resource] = rec
+    return target, name, records, len(files), problems
+
+
+def image_info(data):
+    from PIL import Image
+    if not data or len(data) > MAX_BYTES:
+        raise ValueError('图片为空或超过 30 MiB')
+    with Image.open(io.BytesIO(data)) as im:
+        ext = FORMATS.get(im.format)
+        if not ext or im.width <= 0 or im.height <= 0 or im.width * im.height > 30_000_000:
+            raise ValueError('不支持的图片格式或尺寸')
+        im.verify()
+    with Image.open(io.BytesIO(data)) as im:
+        im.load()
+    return ext
+
+
+def local_info(path):
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
+            return None
+        data = path.read_bytes()
+        return image_info(data), hashlib.sha256(data).hexdigest()
+    except Exception:
+        return None
+
+
+def desired_path(folder, rec, ext='.jpg'):
+    return folder / f'{rec["first_seen"]}_{rec["last_seen"]}_{rec["resource_id"]}{ext}'
+
+
+def local_candidates(folder):
+    result = {}
+    if folder.is_dir():
+        for p in sorted(folder.iterdir()):
+            m = FILE_RE.fullmatch(p.name)
+            if m and p.is_file():
+                result.setdefault(m.group(3), []).append(p)
+    return result
+
+
+def inspect_record(folder, rec, paths):
+    good = [(p, info) for p in paths if (info := local_info(p))]
+    bad = [p.name for p in paths if not any(p == item[0] for item in good)]
+    if not good:
+        return None, None, bad, []
+    canonical = [(p, info) for p, info in good if p == desired_path(folder, rec, info[0])]
+    conflict = len({info[1] for p, info in good}) > 1
+    if conflict and len(canonical) != 1:
+        return None, None, bad, [p.name for p, _ in good]
+    p, info = (canonical or good)[0]
+    duplicates = [x.name for x, _ in good if x != p]
+    return p, info[0], bad, duplicates
+
+
+def candidates(rec):
+    canonical = rec['url']
+    base = canonical.rsplit('/', 1)[0]
+    owner, resource = parse_banner(canonical)[:2]
+    originals = [canonical, canonical + '.jpg']
+    for url in rec.get('source_urls', []):
+        parsed = parse_banner(url)
+        if parsed and parsed[:2] == (owner, resource) and url not in originals:
+            originals.append(url)
+    originals.append(base)
+    out = list(dict.fromkeys(originals))
+    proxy = os.environ.get('TWITTER_PROXY_BASE', '').rstrip('/')
+    if proxy:
+        out.extend(proxy + '/pbs.twimg.com' + urlsplit(u).path for u in originals)
+    times = sorted(set([rec['first_seen'], rec['last_seen']] + rec.get('snapshot_times', [])))
+    # At most five representative snapshot dates, including both endpoints.
+    if len(times) > 5:
+        times = [times[i * (len(times)-1)//4] for i in range(5)]
+    for ts in reversed(times):
+        if snapshot_ts(ts + '_'):
+            for u in originals:
+                out.append(f'https://web.archive.org/web/{ts}im_/{u}')
+            out.append(f'https://web.archive.org/web/{ts}if_/{canonical}')
+    return list(dict.fromkeys(out))
+
+
+def download(rec, session):
+    errors = []
+    for url in candidates(rec):
+        try:
+            with session.get(url, timeout=(8, 40), stream=True) as response:
+                response.raise_for_status()
+                final = parse_banner(response.url)
+                expected = parse_banner(rec['url'])
+                if final and final[:2] != expected[:2]:
+                    raise ValueError('重定向至不同 banner 资源')
+                data = bytearray()
+                for chunk in response.iter_content(128 * 1024):
+                    data.extend(chunk)
+                    if len(data) > MAX_BYTES:
+                        raise ValueError('响应超过 30 MiB')
+                data = bytes(data)
+                ext = image_info(data)
+            return data, ext, url, errors
+        except Exception as exc:
+            errors.append(f'{url} -> {type(exc).__name__}: {exc}')
+    return None, None, '', errors
+
+
+def backup(path, backup_dir):
+    if path.exists():
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        dest = backup_dir / path.name
+        if not dest.exists():
+            shutil.copy2(path, dest)
+
+
+def sync_home(root, profile, name, source, backup_dir):
+    # Keep actual archived bytes. Convert only the homepage copy if non-JPEG.
+    from PIL import Image
+    data = source.read_bytes()
+    if image_info(data) != '.jpg':
+        with Image.open(io.BytesIO(data)) as im:
+            out = io.BytesIO()
+            im.convert('RGB').save(out, format='JPEG', quality=95, subsampling=0)
+            data = out.getvalue()
+    avatar = root / 'avatar' / '1500x500.jpg'
+    profile_path = root / 'profile.json'
+    if avatar.is_symlink() or profile_path.is_symlink():
+        raise RuntimeError('主页封面或 profile.json 为符号链接，跳过以保护原文件。')
+    if avatar.is_file() and avatar.read_bytes() == data:
+        changed = False
+    else:
+        backup(avatar, backup_dir)
+        atomic_bytes(avatar, data)
+        changed = True
+    updated = dict(profile)
+    if not profile_path.exists() and name:
+        updated['username'] = '@' + name
+    updated['banner'] = 'avatar/1500x500.jpg'
+    if updated != profile or not profile_path.exists():
+        backup(profile_path, backup_dir)
+        write_json(profile_path, updated)
+        changed = True
+    return 'updated' if changed else 'unchanged'
+
+
+def run(root, scan=False, user_id=None):
+    try:
+        import requests
+        from PIL import Image
+    except ImportError as exc:
+        raise RuntimeError('banner 模块需要 requests 和 Pillow：python -m pip install requests Pillow') from exc
+    root = Path(root)
+    if not (root / 'json').is_dir():
+        raise RuntimeError('找不到 wayback_snapshots/json')
+    explicit = uid(user_id)
+    if user_id and not explicit:
+        raise ValueError('--user-id 必须是数字账号 ID')
+    folder = root / 'banner'
+    index_path = folder / 'banner_index.json'
+    profile_path = root / 'profile.json'
+    profile = read_object(profile_path) if profile_path.exists() else {}
+    prior = read_object(index_path) if index_path.exists() else {}
+    target, name, records, nfiles, problems = collect(root, explicit, profile, prior)
+    stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    logs = root / 'media_repair_logs'
+    backup_dir = logs / f'banner_backup_{stamp}'
+    report_path = logs / f'banner_{"scan" if scan else "download"}_{stamp}.json'
+    paths = local_candidates(folder)
+    observed = [r for r in records.values() if r['observed_in_current_scan']]
+    latest_ts = max((r['last_seen'] for r in observed), default='')
+    latest = [r['resource_id'] for r in observed if r['last_seen'] == latest_ts]
+    latest_id = latest[0] if len(latest) == 1 else None
+    index = {'schema_version': 1, 'user_id': target, 'username': name, 'updated_at': datetime.now().isoformat(timespec='seconds'),
+             'timestamp_basis': 'JSON filename snapshot timestamp; not upload or exact change time',
+             'latest_resource_id': latest_id, 'latest_candidates': latest, 'banners': {}}
+    report = {'json_files_scanned': nfiles, 'problems': problems, 'homepage': 'not_changed', 'index': index,
+              'unmatched_local_files': sorted(p.name for k, ps in paths.items() if k not in records for p in ps)}
+    print(f'目标账号：@{name or "?"} (ID {target or "未知"})；扫描 JSON：{nfiles}；历史 banner：{len(records)}')
+    # Preflight every record before making changes; failed downloads remain indexed.
+    for resource, rec in sorted(records.items(), key=lambda x: (x[1]['first_seen'], x[0])):
+        p, ext, bad, extra = inspect_record(folder, rec, paths.get(resource, []))
+        expected = desired_path(folder, rec, ext or '.jpg')
+        state = 'conflict' if p is None and extra else ('rename_needed' if p and p != expected else ('existing' if p else 'missing'))
+        row = dict(rec, filename=expected.name, local_file=p.name if p else None,
+                   downloaded=bool(p), status=state, invalid_files=bad, other_local_files=extra)
+        index['banners'][resource] = row
+        print(f'  {resource}: {row["first_seen"]} ~ {row["last_seen"]} [{state}]')
+    if scan:
+        write_json(report_path, report)
+        print(f'扫描报告：{report_path}；没有下载、重命名或修改 banner/profile。')
+        return 0
+    if not records:
+        write_json(report_path, report)
+        print('没有可归档的目标账号 banner；保留现有主页封面和索引。')
+        return 1 if problems else 0
+    folder.mkdir(parents=True, exist_ok=True)
+    write_json(index_path, index)
+    with requests.Session() as session:
+        session.headers.update({'User-Agent': 'Mozilla/5.0', 'Referer': 'https://twitter.com/'})
+        for resource, row in index['banners'].items():
+            try:
+                if row['status'] == 'conflict':
+                    print(f'  {resource}: 本地存在不同内容的候选文件，保留并跳过。')
+                    continue
+                if row['downloaded']:
+                    source = folder / row['local_file']
+                    dest = folder / row['filename']
+                    if source != dest:
+                        if dest.exists():
+                            if local_info(dest):
+                                raise RuntimeError('目标文件已存在且有效，拒绝覆盖')
+                            backup(dest, backup_dir)
+                        os.replace(source, dest)
+                        row.update(local_file=dest.name, status='renamed')
+                        print(f'  重命名：{source.name} -> {dest.name}')
+                    continue
+                print(f'  下载 {resource} ...', flush=True)
+                data, ext, used, errors = download(row, session)
+                row['errors'] = errors
+                if data is None:
+                    row['status'] = 'failed'
+                    print(f'  失败：{resource}，保留缺失记录。')
+                    continue
+                dest = desired_path(folder, row, ext)
+                if dest.exists():
+                    if local_info(dest):
+                        raise RuntimeError('目标文件已存在且有效，拒绝覆盖')
+                    backup(dest, backup_dir)
+                atomic_bytes(dest, data)
+                row.update(filename=dest.name, local_file=dest.name, downloaded=True, status='downloaded', url_used=used)
+                print(f'  成功：{dest.name}')
+            except Exception as exc:
+                row['status'] = 'error'
+                row['error'] = f'{type(exc).__name__}: {exc}'
+                print(f'  错误：{row["error"]}')
+            finally:
+                write_json(index_path, index)
+    latest_row = index['banners'].get(latest_id)
+    if latest_row and latest_row['downloaded'] and latest_row['status'] not in ('error', 'conflict'):
+        try:
+            report['homepage'] = sync_home(root, profile, name, folder / latest_row['local_file'], backup_dir)
+        except Exception as exc:
+            report['homepage'] = 'error'
+            report['homepage_error'] = f'{type(exc).__name__}: {exc}'
+    else:
+        report['homepage'] = 'latest_missing_or_ambiguous' if observed else 'no_current_observation'
+    index['homepage_sync'] = report['homepage']
+    write_json(index_path, index)
+    write_json(report_path, report)
+    missing = sum(not row['downloaded'] or row['status'] in ('conflict', 'error') for row in index['banners'].values())
+    print(f'历史 banner：{len(records)}；未完成：{missing}；主页封面：{report["homepage"]}')
+    print(f'历史索引：{index_path}\n详细报告：{report_path}')
+    if backup_dir.exists():
+        print(f'原文件备份：{backup_dir}')
+    return 1 if missing or problems or report['homepage'] not in ('updated', 'unchanged') else 0
+'''
+
+
 def _load_original(name: str):
     # Execute each original source inside an isolated module namespace.
     # The original __name__ guard stays inactive; no external .py required.
@@ -1698,12 +2148,14 @@ def _root_for_reports() -> Path:
     raise RuntimeError('找不到 wayback_snapshots 归档目录；请从 accounts\用户名 目录运行。')
 
 
-def _perform(name: str, scan: bool, media_type: str = 'all', root_arg: str | None = None) -> int:
-    action = 'scan' if scan else ('download' if name in ('avatar', 'imgvid') else 'apply')
+def _perform(name: str, scan: bool, media_type: str = 'all', root_arg: str | None = None, user_id: str | None = None) -> int:
+    action = 'scan' if scan else ('download' if name in ('avatar', 'banner', 'imgvid') else 'apply')
     print(f'\n{"=" * 20} {name} / {action} {"=" * 20}', flush=True)
     module = _load_original(name)
     if name == 'avatar':
         return int(module.scan(None) if scan else module.download(None))
+    if name == 'banner':
+        return int(module.run(_root_for_reports(), scan=scan, user_id=user_id))
     if name == 'imgvid':
         return int(module.run_scan(media_type) if scan else module.run_download(media_type))
     if name == 'status':
@@ -1722,18 +2174,22 @@ def _perform(name: str, scan: bool, media_type: str = 'all', root_arg: str | Non
 
 def _parse_args(argv):
     parser = argparse.ArgumentParser(
-        description='头像、图片视频、状态、HTML 四合一修复：无参数依次执行全部 download/apply。',
+        description='头像、封面、图片视频、状态、HTML 五合一修复：无参数依次执行全部 download/apply。',
         epilog='扫描必须指定子指令，例如 media_repair.py avatar --scan；无子指令不能使用 --scan。',
     )
     sub = parser.add_subparsers(dest='command')
+    sub.add_parser('runall', help='依次执行全部修复（等同于无参数）')
     for command, help_text in (
         ('avatar', '头像缺失补下载'),
+        ('banner', '历史主页封面归档、补下载及最新封面同步'),
         ('imgvid', '图片/视频缺失补下载'),
         ('status', '归档状态修正及 TXT 清单更新'),
         ('html', '补回 HTML 缺失的本地图片标签'),
     ):
         p = sub.add_parser(command, help=help_text)
         p.add_argument('--scan', action='store_true', help='只执行该项原有 scan，不执行 download/apply')
+        if command == 'banner':
+            p.add_argument('--user-id', help='明确指定目标账号的数字 ID（自动识别失败时使用）')
         if command == 'imgvid':
             p.add_argument('--type', choices=('all', 'images', 'videos'), default='all',
                            help='处理类型，默认 all')
@@ -1744,7 +2200,7 @@ def _parse_args(argv):
 
 def main(argv=None) -> int:
     args = _parse_args(argv)
-    commands = (args.command,) if args.command else ORDER
+    commands = (args.command,) if args.command not in (None, 'runall') else ORDER
     scan = bool(getattr(args, 'scan', False))
     media_type = getattr(args, 'type', 'all')
     root_arg = getattr(args, 'root', None)
@@ -1775,7 +2231,7 @@ def main(argv=None) -> int:
             print(f'执行顺序：{" -> ".join(commands)}')
             for name in commands:
                 try:
-                    code = _perform(name, scan=scan, media_type=media_type, root_arg=root_arg)
+                    code = _perform(name, scan=scan, media_type=media_type, root_arg=root_arg, user_id=getattr(args, 'user_id', None))
                 except KeyboardInterrupt:
                     interrupted = True
                     code = 130
