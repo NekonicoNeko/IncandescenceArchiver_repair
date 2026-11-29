@@ -1149,8 +1149,8 @@ class MediaIndex:
       avatar_by_name:     name → pid（指向最早建立此索引的 pid）
       avatar_by_username: username → pid
 
-    头像的三路反射：同一用户换头像后 pid 变了，但 name / username 不变，
-    通过任一匹配即可复用已有文件，避免重复下载。
+    历史头像仅按资源 PID 复用，用户名和显示名映射不用于匹配。
+    不同 PID 必须分别归档。
     """
 
     def __init__(self) -> None:
@@ -1185,39 +1185,27 @@ class MediaIndex:
 
     # ── 头像 ───────────────────────────────────────────────────
     def register_avatar(self, pid: str, name: str, username: str, fname: str) -> None:
-        """登记一个新下载的头像到三路索引。"""
+        """只登记文件名与 PID 一致的头像；禁止把旧头像登记到新 PID。"""
+        if not pid or extract_avatar_pid_from_filename(fname) != pid:
+            return
         with self._lock:
-            if pid:
-                self.avatar_by_pid.setdefault(pid, fname)
-            if name and name not in self.avatar_by_name:
-                self.avatar_by_name[name] = pid
-            if username and username not in self.avatar_by_username:
-                self.avatar_by_username[username] = pid
+            # 新下载或确认存在的同 PID 文件替换过期的索引记录。
+            self.avatar_by_pid[pid] = fname
 
     def find_avatar(self, pid: str = "", name: str = "", username: str = "",
                     avatar_dir: str = AVATAR_DIR) -> tuple[str, str]:
-        """
-        按 username → name → pid 顺序查找已下载的头像。
-        返回 (文件名, 命中方式)；找不到则返回 ("", "")。
-        每次返回前检查实际文件存在，避免索引过期。
-        """
+        """仅复用相同 PID 的历史头像；name/username 参数仅为兼容旧调用。"""
+        if not pid:
+            return "", ""
         with self._lock:
-            if username:
-                p = self.avatar_by_username.get(username)
-                if p:
-                    fn = self.avatar_by_pid.get(p, "")
-                    if fn and os.path.exists(os.path.join(avatar_dir, fn)):
-                        return fn, "username"
-            if name:
-                p = self.avatar_by_name.get(name)
-                if p:
-                    fn = self.avatar_by_pid.get(p, "")
-                    if fn and os.path.exists(os.path.join(avatar_dir, fn)):
-                        return fn, "name"
-            if pid:
-                fn = self.avatar_by_pid.get(pid, "")
-                if fn and os.path.exists(os.path.join(avatar_dir, fn)):
-                    return fn, "pid"
+            fn = self.avatar_by_pid.get(pid, "")
+            if fn and extract_avatar_pid_from_filename(fn) == pid:
+                path = os.path.join(avatar_dir, fn)
+                try:
+                    if os.path.isfile(path) and os.path.getsize(path) > 0:
+                        return fn, "pid"
+                except OSError:
+                    pass
         return "", ""
 
 
@@ -1256,7 +1244,7 @@ def build_media_index(scan_json: bool = True, verbose: bool = True) -> MediaInde
     if os.path.isdir(AVATAR_DIR):
         for fname in os.listdir(AVATAR_DIR):
             pid = extract_avatar_pid_from_filename(fname)
-            if pid and pid not in idx.avatar_by_pid:
+            if pid and pid not in idx.avatar_by_pid and os.path.isfile(os.path.join(AVATAR_DIR, fname)) and os.path.getsize(os.path.join(AVATAR_DIR, fname)) > 0:
                 idx.avatar_by_pid[pid] = fname
                 av_count += 1
 
@@ -1970,9 +1958,9 @@ def _download_one_avatar(item: dict, snapshot_ts: str, media_index: MediaIndex,
                          force: bool) -> tuple[bool, str]:
     """
     头像下载：
-      1. 优先按 username → name → pid 顺序查本地，命中则直接登记不下载
+      1. 仅按 PID 查本地，命中同一资源才复用
       2. 否则构造候选 URL 下载
-      3. 下载完成后按 (pid, name, username) 三路登记，供后续推文复用
+      3. 下载完成后按 PID 登记，供引用同一资源的推文复用
     """
     url      = item["url"]
     name     = item.get("name", "")
@@ -1984,7 +1972,7 @@ def _download_one_avatar(item: dict, snapshot_ts: str, media_index: MediaIndex,
         return False, "无法识别 profile pid"
 
     # 复用检查（本地有就跳过）
-    existing, hit = media_index.find_avatar(pid=pid, name=name, username=username)
+    existing, hit = media_index.find_avatar(pid=pid)
     if existing:
         media_index.register_avatar(pid, name, username, existing)
         set_status(KIND_AVATAR, url, STATUS_DONE)
